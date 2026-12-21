@@ -1,0 +1,923 @@
+diff --git a/core/fpdfapi/edit/cpdf_pagecontentgenerator.cpp b/core/fpdfapi/edit/cpdf_pagecontentgenerator.cpp
+index cff86c7..579e88e 100644
+--- a/core/fpdfapi/edit/cpdf_pagecontentgenerator.cpp
++++ b/core/fpdfapi/edit/cpdf_pagecontentgenerator.cpp
+@@ -218,6 +218,37 @@ void RemoveOrRestoreUnusedResources(
+   }
+ }
+ 
++// Counts the pages that use each page dictionary and each resources
++// dictionary, for IsPageResourceShared() in a content generation batch.
++void CountPageResourceUses(CPDF_Document* doc,
++                           CPDF_Document::ContentGenerationCache* cache) {
++  std::map<RetainPtr<const CPDF_Dictionary>, int> page_dict_use_counts;
++  std::map<RetainPtr<const CPDF_Dictionary>, int> resources_use_counts;
++  for (int i = 0; i < doc->GetPageCount(); ++i) {
++    RetainPtr<CPDF_Dictionary> current_page_dict =
++        doc->GetMutablePageDictionary(i);
++    if (!current_page_dict) {
++      continue;
++    }
++
++    ++page_dict_use_counts[current_page_dict];
++    auto page =
++        pdfium::MakeRetain<CPDF_Page>(doc, std::move(current_page_dict));
++    RetainPtr<CPDF_Dictionary> resources = page->GetMutableResources();
++    if (resources) {
++      ++resources_use_counts[std::move(resources)];
++    }
++  }
++  cache->page_dict_use_counts = std::move(page_dict_use_counts);
++  cache->resources_use_counts = std::move(resources_use_counts);
++}
++
++int GetUseCount(const std::map<RetainPtr<const CPDF_Dictionary>, int>& counts,
++                const RetainPtr<const CPDF_Dictionary>& dict) {
++  auto it = counts.find(dict);
++  return it != counts.end() ? it->second : 0;
++}
++
+ bool IsPageResourceShared(CPDF_Document* doc,
+                           RetainPtr<const CPDF_Dictionary> page_dict,
+                           RetainPtr<const CPDF_Dictionary> resources_dict) {
+@@ -225,16 +256,29 @@ bool IsPageResourceShared(CPDF_Document* doc,
+   CHECK(page_dict);
+   CHECK(resources_dict);
+ 
++  CPDF_Document::ContentGenerationCache* cache =
++      doc->GetContentGenerationCache();
+   const uint32_t resources_object_number = resources_dict->GetObjNum();
+   if (resources_object_number) {
+     // If `resources_dict` is not an inline object, then check to see if is a
+     // shared object.
+-    if (pdfium::Contains(GetObjectsWithMultipleReferences(doc),
+-                         resources_object_number)) {
++    if (cache ? HasCachedMultipleReferences(doc, resources_object_number)
++              : pdfium::Contains(GetObjectsWithMultipleReferences(doc),
++                                 resources_object_number)) {
+       return true;
+     }
+   }
+ 
++  if (cache) {
++    // Same as the loop below, with the counts computed once per batch.
++    if (!cache->resources_use_counts.has_value()) {
++      CountPageResourceUses(doc, cache);
++    }
++    return GetUseCount(cache->page_dict_use_counts.value(), page_dict) >= 2 ||
++           GetUseCount(cache->resources_use_counts.value(), resources_dict) >=
++               2;
++  }
++
+   // The check above may not catch all cases. e.g. inline objects. Check all
+   // pages in the document to see if another page is using the same resources.
+   int page_dict_seen = 0;
+@@ -299,6 +343,26 @@ void CloneResourcesDictEntries(CPDF_Document* doc,
+     return;
+   }
+ 
++  if (doc->GetContentGenerationCache()) {
++    // Must modify `resources_dict` after `locker` goes out of scope.
++    for (const auto& entry : entries_to_maybe_clone) {
++      if (HasCachedMultipleReferences(doc, entry.object->GetObjNum())) {
++        RetainPtr<CPDF_Object> clone = entry.object->Clone();
++        RecordAddedReferences(doc, clone.Get());
++        const uint32_t clone_object_number =
++            doc->AddIndirectObject(std::move(clone));
++        RecordRemovedReferences(doc,
++                                resources_dict->GetObjectFor(entry.key.AsStringView()).Get());
++        RecordAddedReferences(
++            doc, resources_dict
++                     ->SetNewFor<CPDF_Reference>(entry.key, doc,
++                                                 clone_object_number)
++                     .Get());
++      }
++    }
++    return;
++  }
++
+   std::set<uint32_t> shared_objects = GetObjectsWithMultipleReferences(doc);
+   if (shared_objects.empty()) {
+     return;
+@@ -483,12 +547,33 @@ void CPDF_PageContentGenerator::UpdateResourcesDict() {
+ 
+   // Do not modify shared resource dictionaries. Give this page its own copy.
+   if (IsPageResourceShared(document_, obj_holder_->GetDict(), resources)) {
+-    resources = pdfium::WrapRetain(resources->Clone()->AsMutableDictionary());
++    RetainPtr<CPDF_Dictionary> shared_resources = std::move(resources);
++    resources =
++        pdfium::WrapRetain(shared_resources->Clone()->AsMutableDictionary());
++    RecordAddedReferences(document_, resources.Get());
++    CPDF_Document::ContentGenerationCache* cache =
++        document_->GetContentGenerationCache();
++    if (cache && cache->resources_use_counts.has_value()) {
++      // This page now uses `resources` instead of `shared_resources`.
++      auto it = cache->resources_use_counts->find(shared_resources);
++      if (it != cache->resources_use_counts->end() && it->second > 0) {
++        --it->second;
++      }
++      (*cache->resources_use_counts)[resources] = 1;
++    }
+     const uint32_t clone_object_number =
+         document_->AddIndirectObject(resources);
+     obj_holder_->SetResources(resources);
+-    obj_holder_->GetMutableDict()->SetNewFor<CPDF_Reference>(
+-        pdfium::page_object::kResources, document_, clone_object_number);
++    RetainPtr<CPDF_Dictionary> holder_dict = obj_holder_->GetMutableDict();
++    RecordRemovedReferences(
++        document_,
++        holder_dict->GetObjectFor(pdfium::page_object::kResources).Get());
++    RecordAddedReferences(
++        document_, holder_dict
++                       ->SetNewFor<CPDF_Reference>(
++                           pdfium::page_object::kResources, document_,
++                           clone_object_number)
++                       .Get());
+   }
+ 
+   // Even though `resources` itself is not shared, its dictionary entries may be
+diff --git a/core/fpdfapi/edit/cpdf_pagecontentmanager.cpp b/core/fpdfapi/edit/cpdf_pagecontentmanager.cpp
+index 82d93a8..99011ed 100644
+--- a/core/fpdfapi/edit/cpdf_pagecontentmanager.cpp
++++ b/core/fpdfapi/edit/cpdf_pagecontentmanager.cpp
+@@ -31,7 +31,9 @@ CPDF_PageContentManager::CPDF_PageContentManager(
+     CPDF_Document* document)
+     : page_obj_holder_(page_obj_holder),
+       document_(document),
+-      objects_with_multi_refs_(GetObjectsWithMultipleReferences(document_)) {
++      objects_with_multi_refs_(document_->GetContentGenerationCache()
++                                   ? std::set<uint32_t>()
++                                   : GetObjectsWithMultipleReferences(document_)) {
+   RetainPtr<CPDF_Dictionary> page_dict = page_obj_holder_->GetMutableDict();
+   RetainPtr<CPDF_Object> contents_obj =
+       page_dict->GetMutableObjectFor("Contents");
+@@ -52,11 +54,10 @@ CPDF_PageContentManager::CPDF_PageContentManager(
+ 
+     contents_array.Reset(indirect_obj->AsMutableArray());
+     if (contents_array) {
+-      if (pdfium::Contains(objects_with_multi_refs_,
+-                           contents_array->GetObjNum())) {
++      if (HasMultipleReferences(contents_array->GetObjNum())) {
+         RetainPtr<CPDF_Array> cloned_contents_array =
+             pdfium::WrapRetain(contents_array->Clone()->AsMutableArray());
+-        page_dict->SetFor("Contents", cloned_contents_array);
++        SetContentsInPageDict(cloned_contents_array);
+         contents_ = std::move(cloned_contents_array);
+       } else {
+         contents_ = std::move(contents_array);
+@@ -109,9 +110,9 @@ size_t CPDF_PageContentManager::AddStream(fxcrt::ostringstream* buf) {
+     new_contents_array->AppendNew<CPDF_Reference>(document_,
+                                                   new_stream->GetObjNum());
+ 
+-    RetainPtr<CPDF_Dictionary> page_dict = page_obj_holder_->GetMutableDict();
+-    page_dict->SetNewFor<CPDF_Reference>("Contents", document_,
+-                                         new_contents_array->GetObjNum());
++    RecordAddedReferences(document_, new_contents_array.Get());
++    SetContentsInPageDict(pdfium::MakeRetain<CPDF_Reference>(
++        document_, new_contents_array->GetObjNum()));
+     contents_ = std::move(new_contents_array);
+     return 1;
+   }
+@@ -119,16 +120,18 @@ size_t CPDF_PageContentManager::AddStream(fxcrt::ostringstream* buf) {
+   // If there is an array, just add the new stream to it, at the last position.
+   RetainPtr<CPDF_Array> contents_array = GetContentsArray();
+   if (contents_array) {
+-    contents_array->AppendNew<CPDF_Reference>(document_,
+-                                              new_stream->GetObjNum());
++    RecordAddedReferences(
++        document_, contents_array
++                       ->AppendNew<CPDF_Reference>(document_,
++                                                   new_stream->GetObjNum())
++                       .Get());
+     return contents_array->size() - 1;
+   }
+ 
+   // There were no Contents, so add the new stream as the single Content stream.
+   // Its index is 0.
+-  RetainPtr<CPDF_Dictionary> page_dict = page_obj_holder_->GetMutableDict();
+-  page_dict->SetNewFor<CPDF_Reference>("Contents", document_,
+-                                       new_stream->GetObjNum());
++  SetContentsInPageDict(
++      pdfium::MakeRetain<CPDF_Reference>(document_, new_stream->GetObjNum()));
+   contents_ = std::move(new_stream);
+   return 0;
+ }
+@@ -143,17 +146,15 @@ void CPDF_PageContentManager::UpdateStream(size_t stream_index,
+ 
+   RetainPtr<CPDF_Stream> existing_stream = GetStreamByIndex(stream_index);
+   CHECK(existing_stream);
+-  if (!pdfium::Contains(objects_with_multi_refs_,
+-                        existing_stream->GetObjNum())) {
++  if (!HasMultipleReferences(existing_stream->GetObjNum())) {
+     existing_stream->SetDataFromStringstreamAndRemoveFilter(buf);
+     return;
+   }
+ 
+   if (GetContentsStream()) {
+     auto new_stream = document_->NewIndirect<CPDF_Stream>(buf);
+-    RetainPtr<CPDF_Dictionary> page_dict = page_obj_holder_->GetMutableDict();
+-    page_dict->SetNewFor<CPDF_Reference>("Contents", document_,
+-                                         new_stream->GetObjNum());
++    SetContentsInPageDict(pdfium::MakeRetain<CPDF_Reference>(
++        document_, new_stream->GetObjNum()));
+   }
+ 
+   RetainPtr<CPDF_Array> contents_array = GetContentsArray();
+@@ -168,7 +169,9 @@ void CPDF_PageContentManager::UpdateStream(size_t stream_index,
+   }
+ 
+   auto new_stream = document_->NewIndirect<CPDF_Stream>(buf);
++  RecordRemovedReferences(document_, stream_reference.Get());
+   stream_reference->SetRef(document_, new_stream->GetObjNum());
++  RecordAddedReferences(document_, stream_reference.Get());
+ }
+ 
+ void CPDF_PageContentManager::ScheduleRemoveStreamByIndex(size_t stream_index) {
+@@ -196,7 +199,7 @@ void CPDF_PageContentManager::ExecuteScheduledRemovals() {
+     // Only stream that can be removed is 0.
+     if (streams_to_remove_.find(0) != streams_to_remove_.end()) {
+       RetainPtr<CPDF_Dictionary> page_dict = page_obj_holder_->GetMutableDict();
+-      page_dict->RemoveFor("Contents");
++      RecordRemovedReferences(document_, page_dict->RemoveFor("Contents").Get());
+     }
+     return;
+   }
+@@ -214,6 +217,8 @@ void CPDF_PageContentManager::ExecuteScheduledRemovals() {
+   // In reverse order so as to not change the indexes in the middle of the loop,
+   // remove the streams.
+   for (size_t stream_index : pdfium::Reversed(streams_to_remove_)) {
++    RecordRemovedReferences(document_,
++                            contents_array->GetObjectAt(stream_index).Get());
+     contents_array->RemoveAt(stream_index);
+     streams_left.erase(streams_left.begin() + stream_index);
+   }
+@@ -245,6 +250,22 @@ RetainPtr<CPDF_Stream> CPDF_PageContentManager::GetContentsStream() {
+   return nullptr;
+ }
+ 
++bool CPDF_PageContentManager::HasMultipleReferences(
++    uint32_t object_number) const {
++  if (document_->GetContentGenerationCache()) {
++    return HasCachedMultipleReferences(document_, object_number);
++  }
++  return pdfium::Contains(objects_with_multi_refs_, object_number);
++}
++
++void CPDF_PageContentManager::SetContentsInPageDict(
++    RetainPtr<CPDF_Object> object) {
++  RetainPtr<CPDF_Dictionary> page_dict = page_obj_holder_->GetMutableDict();
++  RecordRemovedReferences(document_, page_dict->GetObjectFor("Contents").Get());
++  RecordAddedReferences(document_, object.Get());
++  page_dict->SetFor("Contents", std::move(object));
++}
++
+ RetainPtr<CPDF_Array> CPDF_PageContentManager::GetContentsArray() {
+   if (std::holds_alternative<RetainPtr<CPDF_Array>>(contents_)) {
+     return std::get<RetainPtr<CPDF_Array>>(contents_);
+diff --git a/core/fpdfapi/edit/cpdf_pagecontentmanager.h b/core/fpdfapi/edit/cpdf_pagecontentmanager.h
+index 1a6d94b..3ad3d92 100644
+--- a/core/fpdfapi/edit/cpdf_pagecontentmanager.h
++++ b/core/fpdfapi/edit/cpdf_pagecontentmanager.h
+@@ -16,6 +16,7 @@
+ 
+ class CPDF_Array;
+ class CPDF_Document;
++class CPDF_Object;
+ class CPDF_PageObjectHolder;
+ class CPDF_Stream;
+ 
+@@ -52,8 +53,16 @@ class CPDF_PageContentManager {
+   RetainPtr<CPDF_Stream> GetContentsStream();
+   RetainPtr<CPDF_Array> GetContentsArray();
+ 
++  bool HasMultipleReferences(uint32_t object_number) const;
++
++  // Sets /Contents in the page dictionary to `object`, recording the change of
++  // references in a content generation batch.
++  void SetContentsInPageDict(RetainPtr<CPDF_Object> object);
++
+   UnownedPtr<CPDF_PageObjectHolder> const page_obj_holder_;
+   UnownedPtr<CPDF_Document> const document_;
++  // Empty in a content generation batch, which keeps reference counts in the
++  // document instead.
+   const std::set<uint32_t> objects_with_multi_refs_;
+   // When holding a CPDF_Stream, the pointer may be null.
+   std::variant<RetainPtr<CPDF_Stream>, RetainPtr<CPDF_Array>> contents_;
+diff --git a/core/fpdfapi/parser/cpdf_document.cpp b/core/fpdfapi/parser/cpdf_document.cpp
+index 1ca95b1..9fd1a9d 100644
+--- a/core/fpdfapi/parser/cpdf_document.cpp
++++ b/core/fpdfapi/parser/cpdf_document.cpp
+@@ -421,6 +421,20 @@ bool CPDF_Document::IsModifiedAPStream(const CPDF_Stream* stream) const {
+          pdfium::Contains(modified_apstream_ids_, stream->GetObjNum());
+ }
+ 
++CPDF_Document::ContentGenerationCache::ContentGenerationCache() = default;
++
++CPDF_Document::ContentGenerationCache::~ContentGenerationCache() = default;
++
++void CPDF_Document::BeginContentGenerationBatch() {
++  if (!content_generation_cache_) {
++    content_generation_cache_ = std::make_unique<ContentGenerationCache>();
++  }
++}
++
++void CPDF_Document::EndContentGenerationBatch() {
++  content_generation_cache_.reset();
++}
++
+ int CPDF_Document::GetPageIndex(uint32_t objnum) {
+   uint32_t skip_count = 0;
+   bool bSkipped = false;
+diff --git a/core/fpdfapi/parser/cpdf_document.h b/core/fpdfapi/parser/cpdf_document.h
+index 88425f7..2f16667 100644
+--- a/core/fpdfapi/parser/cpdf_document.h
++++ b/core/fpdfapi/parser/cpdf_document.h
+@@ -7,7 +7,9 @@
+ #ifndef CORE_FPDFAPI_PARSER_CPDF_DOCUMENT_H_
+ #define CORE_FPDFAPI_PARSER_CPDF_DOCUMENT_H_
+ 
++#include <map>
+ #include <memory>
++#include <optional>
+ #include <set>
+ #include <utility>
+ #include <vector>
+@@ -40,6 +42,31 @@ class CPDF_Document : public Observable,
+     virtual void PagesInserted(int page_index, size_t num_pages) = 0;
+   };
+ 
++  // Results of document-wide traversals that page content generation needs.
++  // Exists only between BeginContentGenerationBatch() and
++  // EndContentGenerationBatch(), while the caller promises to change the
++  // document only through page objects and content generation, so the results
++  // can be computed once and then kept up to date by content generation itself
++  // instead of being recomputed for every page.
++  struct ContentGenerationCache {
++    ContentGenerationCache();
++    ~ContentGenerationCache();
++
++    // Key: object number. Value: number of references, as counted by
++    // GetObjectsWithMultipleReferences() and then updated with the references
++    // content generation has added and removed since. Only kept exact for the
++    // objects content generation asks about: /Contents arrays and streams,
++    // resource dictionaries, and the dictionaries in them (such as /Font).
++    std::optional<std::map<uint32_t, int>> reference_counts;
++
++    // How many pages use each page dictionary, and each resources dictionary
++    // (including inherited ones).
++    std::optional<std::map<RetainPtr<const CPDF_Dictionary>, int>>
++        page_dict_use_counts;
++    std::optional<std::map<RetainPtr<const CPDF_Dictionary>, int>>
++        resources_use_counts;
++  };
++
+   class LinkListIface {
+    public:
+     // CPDF_Document merely helps manage the lifetime.
+@@ -143,6 +170,13 @@ class CPDF_Document : public Observable,
+   // Returns whether CreateModifiedAPStream() created `stream`.
+   bool IsModifiedAPStream(const CPDF_Stream* stream) const;
+ 
++  void BeginContentGenerationBatch();
++  void EndContentGenerationBatch();
++  // Returns nullptr outside of a content generation batch.
++  ContentGenerationCache* GetContentGenerationCache() const {
++    return content_generation_cache_.get();
++  }
++
+   // CPDF_Parser::ParsedObjectsHolder:
+   bool TryInit() override;
+   RetainPtr<CPDF_Object> ParseIndirectObject(uint32_t objnum) override;
+@@ -238,6 +272,7 @@ class CPDF_Document : public Observable,
+   std::unique_ptr<LinkListIface> links_context_;
+   std::set<uint32_t> modified_apstream_ids_;
+   std::vector<uint32_t> page_list_;  // Page number to page's dict objnum.
++  std::unique_ptr<ContentGenerationCache> content_generation_cache_;
+ 
+   // Must be second to last.
+   StockFontClearer stock_font_clearer_;
+diff --git a/core/fpdfapi/parser/object_tree_traversal_util.cpp b/core/fpdfapi/parser/object_tree_traversal_util.cpp
+index eebcff1..651ebb5 100644
+--- a/core/fpdfapi/parser/object_tree_traversal_util.cpp
++++ b/core/fpdfapi/parser/object_tree_traversal_util.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include <stdint.h>
+ 
++#include <algorithm>
+ #include <map>
+ #include <queue>
+ #include <set>
+@@ -17,6 +18,7 @@
+ #include "core/fpdfapi/parser/cpdf_document.h"
+ #include "core/fpdfapi/parser/cpdf_reference.h"
+ #include "core/fpdfapi/parser/cpdf_stream.h"
++#include "core/fpdfapi/parser/cpdf_object.h"
+ #include "core/fxcrt/check.h"
+ #include "core/fxcrt/containers/contains.h"
+ #include "core/fxcrt/unowned_ptr.h"
+@@ -220,3 +222,93 @@ std::set<uint32_t> GetObjectsWithMultipleReferences(
+   }
+   return results;
+ }
++
++std::map<uint32_t, int> GetObjectReferenceCounts(
++    const CPDF_Document* document) {
++  ObjectTreeTraverser traverser(document);
++  traverser.Traverse();
++  return traverser.referenced_objects();
++}
++
++namespace {
++
++std::map<uint32_t, int>& GetCachedReferenceCounts(CPDF_Document* document) {
++  CPDF_Document::ContentGenerationCache* cache =
++      document->GetContentGenerationCache();
++  CHECK(cache);
++  if (!cache->reference_counts.has_value()) {
++    cache->reference_counts = GetObjectReferenceCounts(document);
++  }
++  return cache->reference_counts.value();
++}
++
++void RecordReferences(CPDF_Document* document,
++                      const CPDF_Object* object,
++                      int delta) {
++  CPDF_Document::ContentGenerationCache* cache =
++      document->GetContentGenerationCache();
++  if (!object || !cache || !cache->reference_counts.has_value()) {
++    // Without a cache, or before the counts are computed, there is nothing to
++    // update: the traversal will see the current state.
++    return;
++  }
++
++  std::map<uint32_t, int>& counts = cache->reference_counts.value();
++  std::vector<RetainPtr<const CPDF_Object>> pending = {
++      pdfium::WrapRetain(object)};
++  while (!pending.empty()) {
++    RetainPtr<const CPDF_Object> current = std::move(pending.back());
++    pending.pop_back();
++    switch (current->GetType()) {
++      case CPDF_Object::kArray: {
++        CPDF_ArrayLocker locker(current->AsArray());
++        for (const auto& it : locker) {
++          pending.push_back(it);
++        }
++        break;
++      }
++      case CPDF_Object::kDictionary: {
++        CPDF_DictionaryLocker locker(current->AsDictionary());
++        for (const auto& it : locker) {
++          pending.push_back(it.second);
++        }
++        break;
++      }
++      case CPDF_Object::kStream: {
++        CPDF_DictionaryLocker locker(current->AsStream()->GetDict());
++        for (const auto& it : locker) {
++          pending.push_back(it.second);
++        }
++        break;
++      }
++      case CPDF_Object::kReference: {
++        const uint32_t object_number = current->AsReference()->GetRefObjNum();
++        if (object_number) {
++          int& count = counts[object_number];
++          count = std::max(count + delta, 0);
++        }
++        break;
++      }
++      default:
++        break;
++    }
++  }
++}
++
++}  // namespace
++
++bool HasCachedMultipleReferences(CPDF_Document* document,
++                                 uint32_t object_number) {
++  const std::map<uint32_t, int>& counts = GetCachedReferenceCounts(document);
++  auto it = counts.find(object_number);
++  return it != counts.end() && it->second > 1;
++}
++
++void RecordAddedReferences(CPDF_Document* document, const CPDF_Object* object) {
++  RecordReferences(document, object, 1);
++}
++
++void RecordRemovedReferences(CPDF_Document* document,
++                             const CPDF_Object* object) {
++  RecordReferences(document, object, -1);
++}
+diff --git a/core/fpdfapi/parser/object_tree_traversal_util.h b/core/fpdfapi/parser/object_tree_traversal_util.h
+index e9db96d..02afb97 100644
+--- a/core/fpdfapi/parser/object_tree_traversal_util.h
++++ b/core/fpdfapi/parser/object_tree_traversal_util.h
+@@ -7,9 +7,11 @@
+ 
+ #include <stdint.h>
+ 
++#include <map>
+ #include <set>
+ 
+ class CPDF_Document;
++class CPDF_Object;
+ 
+ // Traverses `document` starting with its trailer, if it has one, or starting at
+ // the catalog, which always exists. The trailer should have a reference to the
+@@ -43,4 +45,24 @@ std::set<uint32_t> GetObjectsWithReferences(const CPDF_Document* document);
+ std::set<uint32_t> GetObjectsWithMultipleReferences(
+     const CPDF_Document* document);
+ 
++// Same as GetObjectsWithMultipleReferences(), but returns how many times each
++// PDF object is referenced.
++std::map<uint32_t, int> GetObjectReferenceCounts(const CPDF_Document* document);
++
++// Must be called only while `document` is in a content generation batch (see
++// CPDF_Document::BeginContentGenerationBatch()). Returns whether
++// GetObjectsWithMultipleReferences() would include `object_number`, using
++// reference counts computed on the first call of the batch and then kept up to
++// date with RecordAddedReferences() and RecordRemovedReferences().
++bool HasCachedMultipleReferences(CPDF_Document* document,
++                                 uint32_t object_number);
++
++// Record that `object` was added to, or removed from, a part of `document`
++// that is reachable from its trailer: the objects that `object` refers to
++// (without following its references) gained or lost a reference. Do nothing
++// outside of a content generation batch.
++void RecordAddedReferences(CPDF_Document* document, const CPDF_Object* object);
++void RecordRemovedReferences(CPDF_Document* document,
++                             const CPDF_Object* object);
++
+ #endif  // CORE_FPDFAPI_PARSER_OBJECT_TREE_TRAVERSAL_UTIL_H_
+diff --git a/fpdfsdk/fpdf_edit_embeddertest.cpp b/fpdfsdk/fpdf_edit_embeddertest.cpp
+index 6e66cf7..9a9d29b 100644
+--- a/fpdfsdk/fpdf_edit_embeddertest.cpp
++++ b/fpdfsdk/fpdf_edit_embeddertest.cpp
+@@ -1478,6 +1478,114 @@ TEST_F(FPDFEditEmbedderTest, RemoveTextObjectWithTwoPagesSharingResourcesDict) {
+   VerifySavedRenderingWithExpectationSuffix(saved_page2.get(), kHelloWorldPng);
+ }
+ 
++TEST_F(FPDFEditEmbedderTest, ContentGenerationBatchSavesSameDocument) {
++  // Edits every page of `filename` in three rounds, generating the content of
++  // each page after each edit, and returns the saved document:
++  // 1. Removes the first object of the first two pages, and adds a text object
++  //    to every page.
++  // 2. Changes the added text objects.
++  // 3. Removes the added text objects.
++  auto edit_and_save = [this](const char* filename,
++                              bool batch) -> std::string {
++    std::string saved;
++    if (!OpenDocument(filename)) {
++      ADD_FAILURE() << filename;
++      return saved;
++    }
++    if (batch) {
++      FPDF_BeginContentGenerationBatch(document());
++    }
++    const int page_count = FPDF_GetPageCount(document());
++    for (int round = 1; round <= 3; ++round) {
++      for (int i = 0; i < page_count; ++i) {
++        ScopedPage page = LoadScopedPage(i);
++        if (!page) {
++          ADD_FAILURE() << filename << " page " << i;
++          continue;
++        }
++        const int object_count = FPDFPage_CountObjects(page.get());
++        if (round == 1) {
++          if (i < 2 && object_count > 0) {
++            ScopedFPDFPageObject first(FPDFPage_GetObject(page.get(), 0));
++            EXPECT_TRUE(FPDFPage_RemoveObject(page.get(), first.get()));
++          }
++          FPDF_PAGEOBJECT text =
++              FPDFPageObj_NewTextObj(document(), "Arial", 12.0f);
++          ScopedFPDFWideString label = GetFPDFWideString(L"Added");
++          EXPECT_TRUE(FPDFText_SetText(text, label.get()));
++          FPDFPageObj_Transform(text, 1, 0, 0, 1, 10, 10);
++          FPDFPage_InsertObject(page.get(), text);
++        } else {
++          FPDF_PAGEOBJECT last =
++              FPDFPage_GetObject(page.get(), object_count - 1);
++          if (!last || FPDFPageObj_GetType(last) != FPDF_PAGEOBJ_TEXT) {
++            ADD_FAILURE() << filename << " page " << i;
++            continue;
++          }
++          if (round == 2) {
++            ScopedFPDFWideString label = GetFPDFWideString(L"Changed");
++            EXPECT_TRUE(FPDFText_SetText(last, label.get()));
++          } else {
++            EXPECT_TRUE(FPDFPage_RemoveObject(page.get(), last));
++            FPDFPageObj_Destroy(last);
++          }
++        }
++        EXPECT_TRUE(FPDFPage_GenerateContent(page.get()));
++      }
++    }
++    if (batch) {
++      FPDF_EndContentGenerationBatch(document());
++    }
++    ClearString();
++    EXPECT_TRUE(FPDF_SaveAsCopy(document(), this, 0));
++    saved = GetString();
++    CloseDocument();
++    // Remove the file identifiers, which are random.
++    const size_t id_start = saved.find("/ID");
++    if (id_start != std::string::npos) {
++      const size_t id_end = saved.find(']', id_start);
++      if (id_end != std::string::npos) {
++        saved.erase(id_start, id_end + 1 - id_start);
++      }
++    }
++    return saved;
++  };
++
++  for (const char* filename :
++       {"hello_world_2_pages.pdf", "hello_world_2_pages_shared_resources_dict.pdf",
++        "hello_world_2_pages_split_streams.pdf", "rectangles_multi_pages.pdf",
++        "shared_contents_array_inherited_resources.pdf"}) {
++    const std::string expected = edit_and_save(filename, /*batch=*/false);
++    ASSERT_FALSE(expected.empty()) << filename;
++    EXPECT_EQ(expected, edit_and_save(filename, /*batch=*/true)) << filename;
++  }
++}
++
++TEST_F(FPDFEditEmbedderTest, ContentGenerationBatchKeepsSharedObjectsIntact) {
++  // Both pages share /Contents and /Resources. Removing an object from page 1
++  // must not change page 2, in a batch as well.
++  ASSERT_TRUE(OpenDocument("hello_world_2_pages_shared_resources_dict.pdf"));
++  FPDF_BeginContentGenerationBatch(document());
++  {
++    ScopedPage page1 = LoadScopedPage(0);
++    ASSERT_TRUE(page1);
++    ScopedFPDFPageObject page_object(FPDFPage_GetObject(page1.get(), 0));
++    ASSERT_TRUE(page_object);
++    EXPECT_TRUE(FPDFPage_RemoveObject(page1.get(), page_object.get()));
++    EXPECT_TRUE(FPDFPage_GenerateContent(page1.get()));
++  }
++  FPDF_EndContentGenerationBatch(document());
++
++  ASSERT_TRUE(FPDF_SaveAsCopy(document(), this, 0));
++  ScopedSavedDoc saved_document = OpenScopedSavedDocument();
++  ASSERT_TRUE(saved_document);
++  ScopedSavedPage saved_page1 = LoadScopedSavedPage(0);
++  VerifySavedRenderingWithExpectationSuffix(saved_page1.get(),
++                                            kHelloWorldRemovedHelloWorldPng);
++  ScopedSavedPage saved_page2 = LoadScopedSavedPage(1);
++  VerifySavedRenderingWithExpectationSuffix(saved_page2.get(), kHelloWorldPng);
++}
++
+ void CheckMarkCounts(FPDF_PAGE page,
+                      int start_from,
+                      int expected_object_count,
+diff --git a/fpdfsdk/fpdf_editpage.cpp b/fpdfsdk/fpdf_editpage.cpp
+index 7b5613e..d3b6f5b 100644
+--- a/fpdfsdk/fpdf_editpage.cpp
++++ b/fpdfsdk/fpdf_editpage.cpp
+@@ -745,6 +745,22 @@ FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV FPDFPage_GenerateContent(FPDF_PAGE page) {
+   return true;
+ }
+ 
++FPDF_EXPORT void FPDF_CALLCONV
++FPDF_BeginContentGenerationBatch(FPDF_DOCUMENT document) {
++  CPDF_Document* doc = CPDFDocumentFromFPDFDocument(document);
++  if (doc) {
++    doc->BeginContentGenerationBatch();
++  }
++}
++
++FPDF_EXPORT void FPDF_CALLCONV
++FPDF_EndContentGenerationBatch(FPDF_DOCUMENT document) {
++  CPDF_Document* doc = CPDFDocumentFromFPDFDocument(document);
++  if (doc) {
++    doc->EndContentGenerationBatch();
++  }
++}
++
+ FPDF_EXPORT void FPDF_CALLCONV
+ FPDFPageObj_Transform(FPDF_PAGEOBJECT page_object,
+                       double a,
+diff --git a/fpdfsdk/fpdf_view_c_api_test.c b/fpdfsdk/fpdf_view_c_api_test.c
+index 0de97ff..699bebd 100644
+--- a/fpdfsdk/fpdf_view_c_api_test.c
++++ b/fpdfsdk/fpdf_view_c_api_test.c
+@@ -283,7 +283,9 @@ int CheckPDFiumCApi() {
+     CHK(FPDFText_SetCharcodes);
+     CHK(FPDFText_SetPositions);
+     CHK(FPDFText_SetText);
++    CHK(FPDF_BeginContentGenerationBatch);
+     CHK(FPDF_CreateNewDocument);
++    CHK(FPDF_EndContentGenerationBatch);
+     CHK(FPDF_MovePages);
+ 
+     // fpdf_ext.h
+diff --git a/public/fpdf_edit.h b/public/fpdf_edit.h
+index 8fac863..219c48e 100644
+--- a/public/fpdf_edit.h
++++ b/public/fpdf_edit.h
+@@ -259,6 +259,32 @@ FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV FPDFPage_HasTransparency(FPDF_PAGE page);
+ // |FPDFPage_GenerateContent| or any changes to |page| will be lost.
+ FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV FPDFPage_GenerateContent(FPDF_PAGE page);
+ 
++// Experimental API.
++// Start a batch of FPDFPage_GenerateContent() calls on pages of |document|.
++//
++//   document - handle to a document.
++//
++// FPDFPage_GenerateContent() traverses the whole document to find out which
++// objects are shared, so calling it for every page takes time proportional to
++// the square of the page count. In a batch, the traversal is done once and its
++// result is kept up to date by FPDFPage_GenerateContent() itself.
++//
++// Until FPDF_EndContentGenerationBatch(), the caller must not change
++// |document| other than by loading and closing pages, adding, removing and
++// changing page objects, and calling FPDFPage_GenerateContent(). Otherwise,
++// FPDFPage_GenerateContent() may change objects shared with other pages.
++// Calling this function again before FPDF_EndContentGenerationBatch() does
++// nothing.
++FPDF_EXPORT void FPDF_CALLCONV
++FPDF_BeginContentGenerationBatch(FPDF_DOCUMENT document);
++
++// Experimental API.
++// End the batch started by FPDF_BeginContentGenerationBatch().
++//
++//   document - handle to a document.
++FPDF_EXPORT void FPDF_CALLCONV
++FPDF_EndContentGenerationBatch(FPDF_DOCUMENT document);
++
+ // Destroy |page_object| by releasing its resources. |page_object| must have
+ // been created by FPDFPageObj_CreateNew{Path|Rect}() or
+ // FPDFPageObj_New{Text|Image}Obj(). This function must be called on
+diff --git a/testing/resources/shared_contents_array_inherited_resources.in b/testing/resources/shared_contents_array_inherited_resources.in
+new file mode 100644
+index 0000000..0f381de
+--- /dev/null
++++ b/testing/resources/shared_contents_array_inherited_resources.in
+@@ -0,0 +1,72 @@
++{{header}}
++{{object 1 0}} <<
++  /Type /Catalog
++  /Pages 2 0 R
++>>
++endobj
++{{object 2 0}} <<
++  /Type /Pages
++  /Count 3
++  /Kids [3 0 R 4 0 R 5 0 R]
++  /MediaBox [0 0 200 200]
++  /Resources <<
++    /Font 6 0 R
++  >>
++>>
++endobj
++{{object 3 0}} <<
++  /Type /Page
++  /Parent 2 0 R
++  /Contents 8 0 R
++>>
++endobj
++{{object 4 0}} <<
++  /Type /Page
++  /Parent 2 0 R
++  /Contents 8 0 R
++>>
++endobj
++{{object 5 0}} <<
++  /Type /Page
++  /Parent 2 0 R
++  /Contents 10 0 R
++>>
++endobj
++{{object 6 0}} <<
++  /F1 7 0 R
++>>
++endobj
++{{object 7 0}} <<
++  /Type /Font
++  /Subtype /Type1
++  /BaseFont /Times-Roman
++>>
++endobj
++{{object 8 0}} [9 0 R 10 0 R]
++endobj
++{{object 9 0}} <<
++  {{streamlen}}
++>>
++stream
++BT
++20 50 Td
++/F1 12 Tf
++(Hello, world!) Tj
++ET
++endstream
++endobj
++{{object 10 0}} <<
++  {{streamlen}}
++>>
++stream
++BT
++20 100 Td
++/F1 16 Tf
++(Goodbye, world!) Tj
++ET
++endstream
++endobj
++{{xref}}
++{{trailer}}
++{{startxref}}
++%%EOF
+diff --git a/testing/resources/shared_contents_array_inherited_resources.pdf b/testing/resources/shared_contents_array_inherited_resources.pdf
+new file mode 100644
+index 0000000..993d10a
+--- /dev/null
++++ b/testing/resources/shared_contents_array_inherited_resources.pdf
+@@ -0,0 +1,89 @@
++%PDF-1.7
++% ò¤ô
++1 0 obj <<
++  /Type /Catalog
++  /Pages 2 0 R
++>>
++endobj
++2 0 obj <<
++  /Type /Pages
++  /Count 3
++  /Kids [3 0 R 4 0 R 5 0 R]
++  /MediaBox [0 0 200 200]
++  /Resources <<
++    /Font 6 0 R
++  >>
++>>
++endobj
++3 0 obj <<
++  /Type /Page
++  /Parent 2 0 R
++  /Contents 8 0 R
++>>
++endobj
++4 0 obj <<
++  /Type /Page
++  /Parent 2 0 R
++  /Contents 8 0 R
++>>
++endobj
++5 0 obj <<
++  /Type /Page
++  /Parent 2 0 R
++  /Contents 10 0 R
++>>
++endobj
++6 0 obj <<
++  /F1 7 0 R
++>>
++endobj
++7 0 obj <<
++  /Type /Font
++  /Subtype /Type1
++  /BaseFont /Times-Roman
++>>
++endobj
++8 0 obj [9 0 R 10 0 R]
++endobj
++9 0 obj <<
++  /Length 43
++>>
++stream
++BT
++20 50 Td
++/F1 12 Tf
++(Hello, world!) Tj
++ET
++endstream
++endobj
++10 0 obj <<
++  /Length 46
++>>
++stream
++BT
++20 100 Td
++/F1 16 Tf
++(Goodbye, world!) Tj
++ET
++endstream
++endobj
++xref
++0 11
++0000000000 65535 f 
++0000000015 00000 n 
++0000000068 00000 n 
++0000000206 00000 n 
++0000000275 00000 n 
++0000000344 00000 n 
++0000000414 00000 n 
++0000000447 00000 n 
++0000000525 00000 n 
++0000000555 00000 n 
++0000000650 00000 n 
++trailer <<
++  /Root 1 0 R
++  /Size 11
++>>
++startxref
++749
++%%EOF
