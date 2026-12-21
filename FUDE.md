@@ -16,6 +16,12 @@ PDFium itself in `patches/fude/`. Everything else is upstream.
   check that a batch saves the same document as calling `FPDFPage_GenerateContent()`
   alone.
 
+`GetObjectReferenceCounts()` uses the same reference graph and counting as
+`GetObjectsWithMultipleReferences()` (`PdfReferenceGraphBuilder` and
+`pdfium::CalculateReferenceCounts()` since chromium/8218; before that,
+`ObjectTreeTraverser`), so a batch starts from the counts that
+`FPDFPage_GenerateContent()` would see.
+
 The patches only add functions: an app that looks them up at run time keeps working with
 the upstream binaries.
 
@@ -33,4 +39,6 @@ the upstream binaries.
    file, and check that the patches still apply (`patch -p1 --dry-run` in a checkout of
    PDFium `chromium/NNNN`). Fix them if they do not.
 3. Build and run the embedder tests locally if the patched code changed upstream.
+   Since chromium/8218 (or earlier), PDFium needs `enable_rust = true` in `args.gn` (the
+   upstream `steps/05-configure.sh` sets it).
 4. Run `Fude build` with `release` on, and update the URL and SHA-256 values in the app.

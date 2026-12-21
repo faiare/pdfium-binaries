@@ -1,5 +1,5 @@
 diff --git a/core/fpdfapi/edit/cpdf_pagecontentgenerator.cpp b/core/fpdfapi/edit/cpdf_pagecontentgenerator.cpp
-index cff86c7..579e88e 100644
+index fb97506b4..b80ceef81 100644
 --- a/core/fpdfapi/edit/cpdf_pagecontentgenerator.cpp
 +++ b/core/fpdfapi/edit/cpdf_pagecontentgenerator.cpp
 @@ -218,6 +218,37 @@ void RemoveOrRestoreUnusedResources(
@@ -137,7 +137,7 @@ index cff86c7..579e88e 100644
  
    // Even though `resources` itself is not shared, its dictionary entries may be
 diff --git a/core/fpdfapi/edit/cpdf_pagecontentmanager.cpp b/core/fpdfapi/edit/cpdf_pagecontentmanager.cpp
-index 82d93a8..99011ed 100644
+index 82d93a82e..99011ed41 100644
 --- a/core/fpdfapi/edit/cpdf_pagecontentmanager.cpp
 +++ b/core/fpdfapi/edit/cpdf_pagecontentmanager.cpp
 @@ -31,7 +31,9 @@ CPDF_PageContentManager::CPDF_PageContentManager(
@@ -275,7 +275,7 @@ index 82d93a8..99011ed 100644
    if (std::holds_alternative<RetainPtr<CPDF_Array>>(contents_)) {
      return std::get<RetainPtr<CPDF_Array>>(contents_);
 diff --git a/core/fpdfapi/edit/cpdf_pagecontentmanager.h b/core/fpdfapi/edit/cpdf_pagecontentmanager.h
-index 1a6d94b..3ad3d92 100644
+index 1a6d94b39..3ad3d92e8 100644
 --- a/core/fpdfapi/edit/cpdf_pagecontentmanager.h
 +++ b/core/fpdfapi/edit/cpdf_pagecontentmanager.h
 @@ -16,6 +16,7 @@
@@ -304,10 +304,10 @@ index 1a6d94b..3ad3d92 100644
    // When holding a CPDF_Stream, the pointer may be null.
    std::variant<RetainPtr<CPDF_Stream>, RetainPtr<CPDF_Array>> contents_;
 diff --git a/core/fpdfapi/parser/cpdf_document.cpp b/core/fpdfapi/parser/cpdf_document.cpp
-index 1ca95b1..9fd1a9d 100644
+index 605e3cdf7..75960d1db 100644
 --- a/core/fpdfapi/parser/cpdf_document.cpp
 +++ b/core/fpdfapi/parser/cpdf_document.cpp
-@@ -421,6 +421,20 @@ bool CPDF_Document::IsModifiedAPStream(const CPDF_Stream* stream) const {
+@@ -430,6 +430,20 @@ bool CPDF_Document::IsModifiedAPStream(const CPDF_Stream* stream) const {
           pdfium::Contains(modified_apstream_ids_, stream->GetObjNum());
  }
  
@@ -329,7 +329,7 @@ index 1ca95b1..9fd1a9d 100644
    uint32_t skip_count = 0;
    bool bSkipped = false;
 diff --git a/core/fpdfapi/parser/cpdf_document.h b/core/fpdfapi/parser/cpdf_document.h
-index 88425f7..2f16667 100644
+index 400e18e84..284c78cec 100644
 --- a/core/fpdfapi/parser/cpdf_document.h
 +++ b/core/fpdfapi/parser/cpdf_document.h
 @@ -7,7 +7,9 @@
@@ -374,7 +374,7 @@ index 88425f7..2f16667 100644
    class LinkListIface {
     public:
      // CPDF_Document merely helps manage the lifetime.
-@@ -143,6 +170,13 @@ class CPDF_Document : public Observable,
+@@ -152,6 +179,13 @@ class CPDF_Document : public Observable,
    // Returns whether CreateModifiedAPStream() created `stream`.
    bool IsModifiedAPStream(const CPDF_Stream* stream) const;
  
@@ -388,7 +388,7 @@ index 88425f7..2f16667 100644
    // CPDF_Parser::ParsedObjectsHolder:
    bool TryInit() override;
    RetainPtr<CPDF_Object> ParseIndirectObject(uint32_t objnum) override;
-@@ -238,6 +272,7 @@ class CPDF_Document : public Observable,
+@@ -264,6 +298,7 @@ class CPDF_Document : public Observable,
    std::unique_ptr<LinkListIface> links_context_;
    std::set<uint32_t> modified_apstream_ids_;
    std::vector<uint32_t> page_list_;  // Page number to page's dict objnum.
@@ -397,7 +397,7 @@ index 88425f7..2f16667 100644
    // Must be second to last.
    StockFontClearer stock_font_clearer_;
 diff --git a/core/fpdfapi/parser/object_tree_traversal_util.cpp b/core/fpdfapi/parser/object_tree_traversal_util.cpp
-index eebcff1..651ebb5 100644
+index 0932bbc93..a602db066 100644
 --- a/core/fpdfapi/parser/object_tree_traversal_util.cpp
 +++ b/core/fpdfapi/parser/object_tree_traversal_util.cpp
 @@ -6,6 +6,7 @@
@@ -408,24 +408,23 @@ index eebcff1..651ebb5 100644
  #include <map>
  #include <queue>
  #include <set>
-@@ -17,6 +18,7 @@
+@@ -15,6 +16,7 @@
+ #include "core/fpdfapi/parser/cpdf_array.h"
+ #include "core/fpdfapi/parser/cpdf_dictionary.h"
  #include "core/fpdfapi/parser/cpdf_document.h"
++#include "core/fpdfapi/parser/cpdf_object.h"
  #include "core/fpdfapi/parser/cpdf_reference.h"
  #include "core/fpdfapi/parser/cpdf_stream.h"
-+#include "core/fpdfapi/parser/cpdf_object.h"
- #include "core/fxcrt/check.h"
- #include "core/fxcrt/containers/contains.h"
- #include "core/fxcrt/unowned_ptr.h"
-@@ -220,3 +222,93 @@ std::set<uint32_t> GetObjectsWithMultipleReferences(
+ #include "core/fpdfapi/parser/tree_traversal_util.h"
+@@ -211,3 +213,92 @@ std::set<uint32_t> GetObjectsWithMultipleReferences(
    }
    return results;
  }
 +
 +std::map<uint32_t, int> GetObjectReferenceCounts(
 +    const CPDF_Document* document) {
-+  ObjectTreeTraverser traverser(document);
-+  traverser.Traverse();
-+  return traverser.referenced_objects();
++  PdfReferenceGraph graph = PdfReferenceGraphBuilder(document).Build();
++  return pdfium::CalculateReferenceCounts(graph.roots, graph.adj);
 +}
 +
 +namespace {
@@ -511,22 +510,25 @@ index eebcff1..651ebb5 100644
 +  RecordReferences(document, object, -1);
 +}
 diff --git a/core/fpdfapi/parser/object_tree_traversal_util.h b/core/fpdfapi/parser/object_tree_traversal_util.h
-index e9db96d..02afb97 100644
+index 444529f1b..71a440422 100644
 --- a/core/fpdfapi/parser/object_tree_traversal_util.h
 +++ b/core/fpdfapi/parser/object_tree_traversal_util.h
-@@ -7,9 +7,11 @@
+@@ -7,12 +7,14 @@
  
  #include <stdint.h>
  
 +#include <map>
  #include <set>
+ #include <vector>
+ 
+ #include "core/fpdfapi/parser/tree_traversal_util.h"
  
  class CPDF_Document;
 +class CPDF_Object;
  
- // Traverses `document` starting with its trailer, if it has one, or starting at
- // the catalog, which always exists. The trailer should have a reference to the
-@@ -43,4 +45,24 @@ std::set<uint32_t> GetObjectsWithReferences(const CPDF_Document* document);
+ struct PdfReferenceGraph {
+   std::vector<pdfium::NodeId> roots;
+@@ -55,4 +57,24 @@ std::set<uint32_t> GetObjectsWithReferences(const CPDF_Document* document);
  std::set<uint32_t> GetObjectsWithMultipleReferences(
      const CPDF_Document* document);
  
@@ -552,11 +554,11 @@ index e9db96d..02afb97 100644
 +
  #endif  // CORE_FPDFAPI_PARSER_OBJECT_TREE_TRAVERSAL_UTIL_H_
 diff --git a/fpdfsdk/fpdf_edit_embeddertest.cpp b/fpdfsdk/fpdf_edit_embeddertest.cpp
-index 6e66cf7..9a9d29b 100644
+index ed08e9ace..90c9423d8 100644
 --- a/fpdfsdk/fpdf_edit_embeddertest.cpp
 +++ b/fpdfsdk/fpdf_edit_embeddertest.cpp
-@@ -1478,6 +1478,114 @@ TEST_F(FPDFEditEmbedderTest, RemoveTextObjectWithTwoPagesSharingResourcesDict) {
-   VerifySavedRenderingWithExpectationSuffix(saved_page2.get(), kHelloWorldPng);
+@@ -1446,6 +1446,116 @@ TEST_F(FPDFEditEmbedderTest, RemoveTextObjectWithTwoPagesSharingResourcesDict) {
+   VerifySavedRenderingWithDisplayList(saved_page2.get(), "hello_world");
  }
  
 +TEST_F(FPDFEditEmbedderTest, ContentGenerationBatchSavesSameDocument) {
@@ -661,20 +663,22 @@ index 6e66cf7..9a9d29b 100644
 +  ScopedSavedDoc saved_document = OpenScopedSavedDocument();
 +  ASSERT_TRUE(saved_document);
 +  ScopedSavedPage saved_page1 = LoadScopedSavedPage(0);
-+  VerifySavedRenderingWithExpectationSuffix(saved_page1.get(),
-+                                            kHelloWorldRemovedHelloWorldPng);
++  ASSERT_TRUE(saved_page1);
++  VerifySavedRenderingWithDisplayList(saved_page1.get(),
++                                      "hello_world_removed_hello_world");
 +  ScopedSavedPage saved_page2 = LoadScopedSavedPage(1);
-+  VerifySavedRenderingWithExpectationSuffix(saved_page2.get(), kHelloWorldPng);
++  ASSERT_TRUE(saved_page2);
++  VerifySavedRenderingWithDisplayList(saved_page2.get(), "hello_world");
 +}
 +
  void CheckMarkCounts(FPDF_PAGE page,
                       int start_from,
                       int expected_object_count,
 diff --git a/fpdfsdk/fpdf_editpage.cpp b/fpdfsdk/fpdf_editpage.cpp
-index 7b5613e..d3b6f5b 100644
+index f19bc930f..330a8a029 100644
 --- a/fpdfsdk/fpdf_editpage.cpp
 +++ b/fpdfsdk/fpdf_editpage.cpp
-@@ -745,6 +745,22 @@ FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV FPDFPage_GenerateContent(FPDF_PAGE page) {
+@@ -867,6 +867,22 @@ FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV FPDFPage_GenerateContent(FPDF_PAGE page) {
    return true;
  }
  
@@ -698,10 +702,10 @@ index 7b5613e..d3b6f5b 100644
  FPDFPageObj_Transform(FPDF_PAGEOBJECT page_object,
                        double a,
 diff --git a/fpdfsdk/fpdf_view_c_api_test.c b/fpdfsdk/fpdf_view_c_api_test.c
-index 0de97ff..699bebd 100644
+index d67d4fbb4..df6097c95 100644
 --- a/fpdfsdk/fpdf_view_c_api_test.c
 +++ b/fpdfsdk/fpdf_view_c_api_test.c
-@@ -283,7 +283,9 @@ int CheckPDFiumCApi() {
+@@ -291,7 +291,9 @@ int CheckPDFiumCApi() {
      CHK(FPDFText_SetCharcodes);
      CHK(FPDFText_SetPositions);
      CHK(FPDFText_SetText);
@@ -712,7 +716,7 @@ index 0de97ff..699bebd 100644
  
      // fpdf_ext.h
 diff --git a/public/fpdf_edit.h b/public/fpdf_edit.h
-index 8fac863..219c48e 100644
+index 8830eb518..e49bf5f84 100644
 --- a/public/fpdf_edit.h
 +++ b/public/fpdf_edit.h
 @@ -259,6 +259,32 @@ FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV FPDFPage_HasTransparency(FPDF_PAGE page);
@@ -750,7 +754,7 @@ index 8fac863..219c48e 100644
  // FPDFPageObj_New{Text|Image}Obj(). This function must be called on
 diff --git a/testing/resources/shared_contents_array_inherited_resources.in b/testing/resources/shared_contents_array_inherited_resources.in
 new file mode 100644
-index 0000000..0f381de
+index 000000000..0f381de41
 --- /dev/null
 +++ b/testing/resources/shared_contents_array_inherited_resources.in
 @@ -0,0 +1,72 @@
@@ -828,7 +832,7 @@ index 0000000..0f381de
 +%%EOF
 diff --git a/testing/resources/shared_contents_array_inherited_resources.pdf b/testing/resources/shared_contents_array_inherited_resources.pdf
 new file mode 100644
-index 0000000..993d10a
+index 000000000..993d10a64
 --- /dev/null
 +++ b/testing/resources/shared_contents_array_inherited_resources.pdf
 @@ -0,0 +1,89 @@
